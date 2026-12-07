@@ -23,6 +23,13 @@ import {
 } from '../shared/schemas';
 import { newProfileId } from '../db/queries';
 import {
+  buildFtsQuery,
+  deleteProfileIndexes,
+  parseModSubmissionIds,
+  parseProfileTags,
+  syncProfileIndexes,
+} from '../db/searchIndex';
+import {
   base64urlDecode,
   base64urlEncode,
   derivePortableMetadata,
@@ -62,25 +69,52 @@ function parseJsonStringArray(raw: string | null, max: number): string[] | null 
 }
 
 profileRoutes.get('/', async (c) => {
-  const parsed = ListProfilesQuery.safeParse(Object.fromEntries(new URL(c.req.url).searchParams));
+  const params = new URL(c.req.url).searchParams;
+  const parsed = ListProfilesQuery.safeParse({
+    ...Object.fromEntries(params),
+    tags: params.has('tags') ? params.getAll('tags') : undefined,
+  });
   if (!parsed.success) {
     return c.json({ error: 'invalid query', issues: parsed.error.flatten() }, 400);
   }
-  const { sort, hero, hideNsfw, page } = parsed.data;
+  const { sort, hero, hideNsfw, page, tags, q } = parsed.data;
   const offset = (page - 1) * PAGE_SIZE;
+  const ftsQuery = q ? buildFtsQuery(q) : null;
+  if (params.has('q') && !ftsQuery) {
+    return c.json({ page, page_size: PAGE_SIZE, total: 0, profiles: [] } satisfies ListProfilesResponse);
+  }
+  const searchJoin = ftsQuery
+    ? 'JOIN published_profiles_fts fts ON fts.profile_id = p.id'
+    : '';
 
-  // Build ORDER BY clause. We rely on the partial indexes from migration 0001.
+  // Build ORDER BY clause. We rely on the partial indexes from migration 0001
+  // for top/new/featured; trending uses a recency-weighted like decay.
   let orderBy = 'p.like_count DESC, p.created_at DESC';
+  const orderBinds: unknown[] = [];
   if (sort === 'new') orderBy = 'p.created_at DESC';
   if (sort === 'featured') orderBy = 'p.is_featured DESC, p.updated_at DESC';
+  if (sort === 'trending') {
+    const nowSec = Math.floor(Date.now() / 1000);
+    orderBy =
+      '(CAST(p.like_count + 1 AS REAL) / ((CASE WHEN ? > p.created_at THEN (? - p.created_at) / 86400.0 ELSE 0.0 END) + 3.0)) DESC, p.created_at DESC';
+    orderBinds.push(nowSec, nowSec);
+  }
 
   const conditions: string[] = ['p.deleted_at IS NULL'];
   const binds: unknown[] = [];
-  if (sort === 'hero' && hero) {
-    conditions.push('p.primary_hero = ?');
+  if (hero) {
+    conditions.push('EXISTS (SELECT 1 FROM profile_heroes ph WHERE ph.profile_id = p.id AND ph.hero = ?)');
     binds.push(hero);
   } else if (sort === 'hero') {
     conditions.push('p.primary_hero IS NOT NULL');
+  }
+  for (const tag of tags ?? []) {
+    conditions.push('EXISTS (SELECT 1 FROM profile_tags pt WHERE pt.profile_id = p.id AND pt.tag = ?)');
+    binds.push(tag);
+  }
+  if (ftsQuery) {
+    conditions.push('published_profiles_fts MATCH ?');
+    binds.push(ftsQuery);
   }
   if (hideNsfw) {
     conditions.push('p.has_nsfw = 0');
@@ -108,29 +142,32 @@ profileRoutes.get('/', async (c) => {
     .prepare(
       `SELECT p.id, p.title, p.description, p.has_nsfw, p.mod_count,
               p.primary_hero, p.like_count, p.is_featured,
-              p.created_at, p.updated_at, p.thumbnail_urls, p.heroes,
+              p.created_at, p.updated_at, p.thumbnail_urls, p.heroes, p.tags, p.mod_submission_ids,
               u.id AS owner_id, u.display_name AS owner_name, u.avatar_url AS owner_avatar
               ${viewerCol}
          FROM published_profiles p
          JOIN users u ON u.id = p.owner_user_id
          ${viewerJoin}
+         ${searchJoin}
         WHERE ${where}
         ORDER BY ${orderBy}
         LIMIT ? OFFSET ?`
     )
-    .bind(...viewerBinds, ...binds, PAGE_SIZE, offset)
+    .bind(...viewerBinds, ...binds, ...orderBinds, PAGE_SIZE, offset)
     .all<{
       id: string; title: string; description: string | null;
       has_nsfw: number; mod_count: number; primary_hero: string | null;
       like_count: number; is_featured: number;
       created_at: number; updated_at: number;
       thumbnail_urls: string | null; heroes: string | null;
+      tags: string | null; mod_submission_ids: string | null;
       owner_id: string; owner_name: string; owner_avatar: string | null;
       viewer_has_liked: number | null;
     }>();
 
   const total = await c.env.DB
-    .prepare(`SELECT COUNT(*) AS n FROM published_profiles p WHERE ${where}`)
+    .prepare(`SELECT COUNT(*) AS n FROM published_profiles p
+      JOIN users u ON u.id = p.owner_user_id ${searchJoin} WHERE ${where}`)
     .bind(...binds)
     .first<{ n: number }>();
 
@@ -148,6 +185,8 @@ profileRoutes.get('/', async (c) => {
     owner: { id: r.owner_id, display_name: r.owner_name, avatar_url: r.owner_avatar },
     thumbnail_urls: parseThumbnailUrls(r.thumbnail_urls),
     heroes: parseHeroes(r.heroes),
+    tags: parseProfileTags(r.tags),
+    mod_submission_ids: parseModSubmissionIds(r.mod_submission_ids),
     viewer_has_liked: viewer ? r.viewer_has_liked === 1 : null,
   }));
 
@@ -167,7 +206,7 @@ profileRoutes.get('/:id', async (c) => {
       `SELECT p.id, p.title, p.description, p.has_nsfw, p.mod_count,
               p.primary_hero, p.like_count, p.is_featured,
               p.created_at, p.updated_at, p.profile_blob,
-              p.thumbnail_urls, p.heroes,
+              p.thumbnail_urls, p.heroes, p.tags, p.mod_submission_ids,
               u.id AS owner_id, u.display_name AS owner_name, u.avatar_url AS owner_avatar
          FROM published_profiles p
          JOIN users u ON u.id = p.owner_user_id
@@ -180,6 +219,7 @@ profileRoutes.get('/:id', async (c) => {
       like_count: number; is_featured: number;
       created_at: number; updated_at: number; profile_blob: ArrayBuffer;
       thumbnail_urls: string | null; heroes: string | null;
+      tags: string | null; mod_submission_ids: string | null;
       owner_id: string; owner_name: string; owner_avatar: string | null;
     }>();
   if (!row) return c.json({ error: 'not found' }, 404);
@@ -215,6 +255,8 @@ profileRoutes.get('/:id', async (c) => {
     viewer_has_liked: viewerHasLiked,
     thumbnail_urls: parseThumbnailUrls(row.thumbnail_urls),
     heroes: parseHeroes(row.heroes),
+    tags: parseProfileTags(row.tags),
+    mod_submission_ids: parseModSubmissionIds(row.mod_submission_ids),
   };
   return c.json(detail);
 });
@@ -230,7 +272,7 @@ profileRoutes.post('/', requireAuth, async (c) => {
   if (!parsed.success) {
     return c.json({ error: 'invalid body', issues: parsed.error.flatten() }, 400);
   }
-  const { title, description, share_code } = parsed.data;
+  const { title, description, share_code, tags } = parsed.data;
 
   // Decompress + validate the share code. The parser enforces the inflated
   // 256 KB cap; we also keep the compressed-byte cap below as a cheap upstream
@@ -277,20 +319,21 @@ profileRoutes.post('/', requireAuth, async (c) => {
   // (`p.description && ...`) treated "" as no description anyway. The PATCH
   // path already does this; mirror it here.
   const normalizedDescription = description && description.length > 0 ? description : null;
-  await c.env.DB
+  await c.env.DB.batch([c.env.DB
     .prepare(
       `INSERT INTO published_profiles
          (id, owner_user_id, title, description, has_nsfw, mod_count,
           primary_hero, profile_blob, like_count, is_featured,
-          created_at, updated_at, thumbnail_urls, heroes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`
+          created_at, updated_at, thumbnail_urls, heroes, tags, mod_submission_ids)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       id, user.id, title, normalizedDescription,
       derived.has_nsfw ? 1 : 0, derived.mod_count, derived.primary_hero,
-      blobBytes, now, now, thumbnailUrlsJson, heroesJson
-    )
-    .run();
+      blobBytes, now, now, thumbnailUrlsJson, heroesJson,
+      tags?.length ? JSON.stringify(tags) : null,
+      derived.mod_submission_ids.length ? JSON.stringify(derived.mod_submission_ids) : null
+    ), ...syncProfileIndexes(c.env.DB, id)]);
 
   const response: PublishResponse = {
     id,
@@ -308,6 +351,8 @@ profileRoutes.post('/', requireAuth, async (c) => {
     viewer_has_liked: false,
     thumbnail_urls: derived.thumbnail_urls,
     heroes: derived.heroes,
+    tags: tags?.length ? tags : null,
+    mod_submission_ids: derived.mod_submission_ids.length ? derived.mod_submission_ids : null,
   };
   return c.json(response, 201);
 });
@@ -326,11 +371,11 @@ async function updatePublishedProfile(
   if (!parsed.success) {
     return c.json({ error: 'invalid body', issues: parsed.error.flatten() }, 400);
   }
-  const { title, description } = parsed.data;
+  const { title, description, tags } = parsed.data;
   const shareCode = 'share_code' in parsed.data && typeof parsed.data.share_code === 'string'
     ? parsed.data.share_code
     : undefined;
-  if (title === undefined && description === undefined && shareCode === undefined) {
+  if (title === undefined && description === undefined && shareCode === undefined && tags === undefined) {
     return c.json({ error: 'no fields to update' }, 400);
   }
 
@@ -341,7 +386,7 @@ async function updatePublishedProfile(
       `SELECT p.id, p.owner_user_id, p.title, p.description, p.has_nsfw, p.mod_count,
               p.primary_hero, p.like_count, p.is_featured,
               p.created_at, p.updated_at, p.profile_blob,
-              p.thumbnail_urls, p.heroes,
+              p.thumbnail_urls, p.heroes, p.tags, p.mod_submission_ids,
               u.id AS owner_id, u.display_name AS owner_name, u.avatar_url AS owner_avatar
          FROM published_profiles p
          JOIN users u ON u.id = p.owner_user_id
@@ -354,6 +399,7 @@ async function updatePublishedProfile(
       like_count: number; is_featured: number;
       created_at: number; updated_at: number; profile_blob: ArrayBuffer;
       thumbnail_urls: string | null; heroes: string | null;
+      tags: string | null; mod_submission_ids: string | null;
       owner_id: string; owner_name: string; owner_avatar: string | null;
     }>();
   if (!row) return c.json({ error: 'not found' }, 404);
@@ -401,32 +447,41 @@ async function updatePublishedProfile(
     nextDescription = description;
   }
 
-  let written;
+  const tagsSetSql = tags !== undefined ? ', tags = ?' : '';
+  const tagsBind = tags !== undefined ? [tags.length ? JSON.stringify(tags) : null] : [];
+  let update;
   if (replacement) {
     const { blobBytes, derived } = replacement;
-    written = await c.env.DB.prepare(
+    update = c.env.DB.prepare(
       `UPDATE published_profiles
           SET title = ?, description = ?, updated_at = ?, profile_blob = ?,
-              has_nsfw = ?, mod_count = ?, primary_hero = ?, thumbnail_urls = ?, heroes = ?
+              has_nsfw = ?, mod_count = ?, primary_hero = ?, thumbnail_urls = ?, heroes = ?,
+              mod_submission_ids = ?${tagsSetSql}
         WHERE id = ? AND owner_user_id = ? AND deleted_at IS NULL
-        RETURNING like_count`
+        RETURNING like_count, tags`
     ).bind(
       nextTitle, nextDescription, now, blobBytes,
       derived.has_nsfw ? 1 : 0, derived.mod_count, derived.primary_hero,
-      JSON.stringify(derived.thumbnail_urls), JSON.stringify(derived.heroes), id, user.id
-    ).first<{ like_count: number }>();
+      JSON.stringify(derived.thumbnail_urls), JSON.stringify(derived.heroes),
+      derived.mod_submission_ids.length ? JSON.stringify(derived.mod_submission_ids) : null,
+      ...tagsBind,
+      id, user.id
+    );
   } else {
-    written = await c.env.DB
+    update = c.env.DB
       .prepare(
         `UPDATE published_profiles
-            SET title = ?, description = ?, updated_at = ?
+            SET title = ?, description = ?, updated_at = ?${tagsSetSql}
           WHERE id = ? AND owner_user_id = ? AND deleted_at IS NULL
-          RETURNING like_count`
+          RETURNING like_count, tags`
       )
-      .bind(nextTitle, nextDescription, now, id, user.id)
-      .first<{ like_count: number }>();
+      .bind(nextTitle, nextDescription, now, ...tagsBind, id, user.id);
   }
-  if (!written) return c.json({ error: 'not found' }, 404);
+  const [written] = await c.env.DB.batch<{ like_count: number; tags: string | null }>([
+    update, ...syncProfileIndexes(c.env.DB, row.id),
+  ]);
+  const updated = written.results[0];
+  if (!updated) return c.json({ error: 'not found' }, 404);
 
   // Mirror GET /:id so the client can swap its cached row in place.
   const blobBytes = replacement?.blobBytes ?? new Uint8Array(row.profile_blob);
@@ -438,7 +493,7 @@ async function updatePublishedProfile(
     has_nsfw: replacement?.derived.has_nsfw ?? row.has_nsfw === 1,
     mod_count: replacement?.derived.mod_count ?? row.mod_count,
     primary_hero: replacement ? replacement.derived.primary_hero : row.primary_hero,
-    like_count: written.like_count,
+    like_count: updated.like_count,
     is_featured: row.is_featured === 1,
     created_at: row.created_at,
     updated_at: now,
@@ -448,6 +503,10 @@ async function updatePublishedProfile(
     viewer_has_liked: null,
     thumbnail_urls: replacement?.derived.thumbnail_urls ?? parseThumbnailUrls(row.thumbnail_urls),
     heroes: replacement?.derived.heroes ?? parseHeroes(row.heroes),
+    tags: parseProfileTags(updated.tags),
+    mod_submission_ids: replacement
+      ? replacement.derived.mod_submission_ids.length ? replacement.derived.mod_submission_ids : null
+      : parseModSubmissionIds(row.mod_submission_ids),
   };
   return c.json(response);
 }
@@ -467,10 +526,9 @@ profileRoutes.delete('/:id', requireAuth, async (c) => {
   if (!row) return c.json({ error: 'not found' }, 404);
   if (row.owner_user_id !== user.id) return c.json({ error: 'not allowed' }, 403);
 
-  await c.env.DB
+  await c.env.DB.batch([c.env.DB
     .prepare(`UPDATE published_profiles SET deleted_at = ? WHERE id = ?`)
-    .bind(now, id)
-    .run();
+    .bind(now, id), ...deleteProfileIndexes(c.env.DB, id)]);
   return c.body(null, 204);
 });
 

@@ -12,6 +12,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Env, Variables } from '../env';
 import { requireAdmin } from '../middleware/auth';
+import { deleteProfileIndexes, deleteUserProfileIndexes, syncProfileIndexes } from '../db/searchIndex';
 import {
   base64urlEncode,
   derivePortableMetadata,
@@ -202,6 +203,7 @@ adminRoutes.post('/profiles/:id/delete', async (c) => {
 
   const now = Math.floor(Date.now() / 1000);
   await c.env.DB.batch([
+    ...deleteProfileIndexes(c.env.DB, id),
     c.env.DB
       .prepare(
         `UPDATE published_profiles SET deleted_at = ?, deletion_reason = ?
@@ -262,6 +264,7 @@ adminRoutes.post('/users/:id/ban', async (c) => {
     // Architecture §7: banning cascades to soft-delete the user's profiles
     // and close any open reports against them.
     await c.env.DB.batch([
+      ...deleteUserProfileIndexes(c.env.DB, id),
       c.env.DB
         .prepare(`UPDATE users SET banned_at = ?, ban_reason = ? WHERE id = ?`)
         .bind(now, parsed.data.reason ?? null, id),
@@ -311,14 +314,14 @@ adminRoutes.post('/backfill-derived', async (c) => {
   let skipped = 0;
   const failures: Array<{ id: string; error: string }> = [];
 
-  type Row = { id: string; profile_blob: ArrayBuffer; created_at: number };
+  type Row = { id: string; title: string; profile_blob: ArrayBuffer; created_at: number };
   for (;;) {
     // Keyset pagination on (created_at, id) so we don't drift if rows mutate
     // mid-walk. Only walks non-deleted rows.
     const stmt = cursorCreatedAt === null
       ? c.env.DB
           .prepare(
-            `SELECT id, profile_blob, created_at
+            `SELECT id, title, profile_blob, created_at
                FROM published_profiles
               WHERE deleted_at IS NULL
               ORDER BY created_at ASC, id ASC
@@ -327,7 +330,7 @@ adminRoutes.post('/backfill-derived', async (c) => {
           .bind(PAGE)
       : c.env.DB
           .prepare(
-            `SELECT id, profile_blob, created_at
+            `SELECT id, title, profile_blob, created_at
                FROM published_profiles
               WHERE deleted_at IS NULL
                 AND (created_at > ? OR (created_at = ? AND id > ?))
@@ -348,18 +351,19 @@ adminRoutes.post('/backfill-derived', async (c) => {
         const blobBytes = new Uint8Array(row.profile_blob);
         const shareCode = `${PORTABLE_PROFILE_SHARE_PREFIX}${base64urlEncode(blobBytes)}`;
         const portable = await parsePortableProfile(shareCode);
-        const derived = derivePortableMetadata(portable, portable.profile.name);
+        const derived = derivePortableMetadata(portable, row.title);
         const thumbnailUrlsJson = derived.thumbnail_urls.length > 0
           ? JSON.stringify(derived.thumbnail_urls)
           : null;
         const heroesJson = derived.heroes.length > 0
           ? JSON.stringify(derived.heroes)
           : null;
-        await c.env.DB
+        await c.env.DB.batch([c.env.DB
           .prepare(
             `UPDATE published_profiles
-                SET thumbnail_urls = ?, heroes = ?, primary_hero = ?, has_nsfw = ?, mod_count = ?
-              WHERE id = ?`
+                SET thumbnail_urls = ?, heroes = ?, primary_hero = ?, has_nsfw = ?, mod_count = ?,
+                    mod_submission_ids = ?
+              WHERE id = ? AND deleted_at IS NULL`
           )
           .bind(
             thumbnailUrlsJson,
@@ -367,9 +371,9 @@ adminRoutes.post('/backfill-derived', async (c) => {
             derived.primary_hero,
             derived.has_nsfw ? 1 : 0,
             derived.mod_count,
+            derived.mod_submission_ids.length ? JSON.stringify(derived.mod_submission_ids) : null,
             row.id
-          )
-          .run();
+          ), ...syncProfileIndexes(c.env.DB, row.id)]);
         updated++;
       } catch (err) {
         skipped++;
@@ -591,14 +595,15 @@ adminRoutes.get('/profiles', async (c) => {
 // resolved as 'deleted' or 'banned').
 adminRoutes.post('/profiles/:id/undelete', async (c) => {
   const id = c.req.param('id');
-  const result = await c.env.DB
+  const [result] = await c.env.DB.batch([c.env.DB
     .prepare(
       `UPDATE published_profiles
           SET deleted_at = NULL, deletion_reason = NULL, updated_at = ?
         WHERE id = ? AND deleted_at IS NOT NULL`
     )
-    .bind(Math.floor(Date.now() / 1000), id)
-    .run();
+    .bind(Math.floor(Date.now() / 1000), id),
+    ...syncProfileIndexes(c.env.DB, id),
+  ]);
   if ((result.meta.changes ?? 0) === 0) {
     return c.json({ error: 'not found or not deleted' }, 404);
   }

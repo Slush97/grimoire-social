@@ -242,6 +242,7 @@ export async function parsePortableProfile(input: string): Promise<PortableProfi
 // ---------- derived metadata ----------
 
 export interface PortableDerived {
+  mod_submission_ids: number[];
   has_nsfw: boolean;
   mod_count: number;
   primary_hero: string | null;
@@ -288,6 +289,14 @@ export function derivePortableMetadata(
 ): PortableDerived {
   const mods = profile.mods;
   const hasNsfw = mods.some((m) => m.hint?.nsfw === true);
+  const submissionIds = new Set<number>();
+  for (const mod of mods) {
+    const id = mod.ref.submissionId;
+    if (mod.source === 'gamebanana' && typeof id === 'number' && Number.isInteger(id) && id > 0) {
+      submissionIds.add(id);
+      if (submissionIds.size === MAX_MODS) break;
+    }
+  }
 
   const tally = new Map<string, number>();
   for (const mod of mods) {
@@ -325,6 +334,7 @@ export function derivePortableMetadata(
 
   return {
     has_nsfw: hasNsfw,
+    mod_submission_ids: [...submissionIds],
     mod_count: mods.length,
     primary_hero: primaryHero,
     heroes,
