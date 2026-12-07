@@ -4,7 +4,9 @@
 import { Hono } from 'hono';
 import type { Env, Variables } from '../env';
 import { requireAuth } from '../middleware/auth';
-import type { MeResponse, ProfileSummary } from '../shared/schemas';
+import { AuthProvider, type MeResponse, type ProfileSummary, type UnlinkProviderResponse } from '../shared/schemas';
+import { listUserProviders, unlinkCredentialFromUser } from '../db/queries';
+import { deleteUserProfileIndexes, parseModSubmissionIds, parseProfileTags } from '../db/searchIndex';
 
 export const meRoutes = new Hono<{ Bindings: Env; Variables: Variables }>();
 
@@ -17,7 +19,7 @@ meRoutes.get('/', async (c) => {
     .prepare(
       `SELECT id, title, description, has_nsfw, mod_count, primary_hero,
               like_count, is_featured, created_at, updated_at,
-              thumbnail_urls, heroes
+              thumbnail_urls, heroes, tags, mod_submission_ids
          FROM published_profiles
         WHERE owner_user_id = ? AND deleted_at IS NULL
         ORDER BY created_at DESC`
@@ -36,6 +38,8 @@ meRoutes.get('/', async (c) => {
       updated_at: number;
       thumbnail_urls: string | null;
       heroes: string | null;
+      tags: string | null;
+      mod_submission_ids: string | null;
     }>();
 
   function decodeStringArray(raw: string | null, max: number): string[] | null {
@@ -64,9 +68,23 @@ meRoutes.get('/', async (c) => {
     owner: { id: user.id, display_name: user.display_name, avatar_url: user.avatar_url },
     thumbnail_urls: decodeStringArray(r.thumbnail_urls, 4),
     heroes: decodeStringArray(r.heroes, 8),
+    tags: parseProfileTags(r.tags),
+    mod_submission_ids: parseModSubmissionIds(r.mod_submission_ids),
   }));
 
-  const body: MeResponse = { user, profiles };
+  const body: MeResponse = { user, profiles, linked_providers: await listUserProviders(c.env, user.id) };
+  return c.json(body);
+});
+
+meRoutes.delete('/providers/:provider', async (c) => {
+  const provider = AuthProvider.safeParse(c.req.param('provider'));
+  if (!provider.success) return c.json({ error: 'invalid provider' }, 400);
+  const result = await unlinkCredentialFromUser(c.env, c.get('user')!.id, provider.data);
+  if (result.status === 'last_provider') {
+    return c.json({ error: 'Cannot unlink your only sign-in method' }, 400);
+  }
+  if (result.status === 'not_linked') return c.json({ error: 'Provider is not linked' }, 404);
+  const body: UnlinkProviderResponse = { linked_providers: result.linked_providers };
   return c.json(body);
 });
 
@@ -124,6 +142,7 @@ meRoutes.delete('/', async (c) => {
   // so the FK declarations stay as documentation but the code is correct
   // either way.
   await c.env.DB.batch([
+    ...deleteUserProfileIndexes(c.env.DB, user.id),
     // Soft-delete this user's published profiles (ADR-014). Keep the
     // artifacts so other users' import history stays coherent.
     c.env.DB

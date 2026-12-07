@@ -6,6 +6,18 @@
 // ADR-015: shared Zod schemas prevent silent client/server drift.
 
 import { z } from 'zod';
+import {
+  PROFILE_TAGS,
+  MAX_PROFILE_TAGS,
+  suggestTagsFromMods,
+  type ProfileTag,
+  type ModTagHint,
+} from './tags.js';
+
+export { PROFILE_TAGS, MAX_PROFILE_TAGS, suggestTagsFromMods };
+export type { ProfileTag, ModTagHint };
+
+export const ProfileTagSchema = z.enum(PROFILE_TAGS);
 
 // ---------- Primitive shapes ----------
 
@@ -51,6 +63,13 @@ export const ProfileSummary = z.object({
   // (which didn't surface this on list rows) still validate; the client
   // treats absent + null identically.
   viewer_has_liked: z.boolean().nullable().optional(),
+  // Curated predefined tags chosen by the publisher (max 4). Optional and
+  // nullable so older servers and pre-migration rows stay valid (ADR-005).
+  tags: z.array(ProfileTagSchema).max(MAX_PROFILE_TAGS).nullable().optional(),
+  // Unique GameBanana submission IDs referenced by this profile's mods.
+  // Derived server-side at publish time so clients can compute "X of Y
+  // installed" against their local library without fetching detail blobs.
+  mod_submission_ids: z.array(z.number().int().positive()).max(100).nullable().optional(),
 });
 export type ProfileSummary = z.infer<typeof ProfileSummary>;
 
@@ -66,10 +85,28 @@ export type ProfileDetail = z.infer<typeof ProfileDetail>;
 
 // ---------- Auth ----------
 
+export const AuthProvider = z.enum(['steam', 'discord']);
+export type AuthProvider = z.infer<typeof AuthProvider>;
+
+export const AuthProvidersResponse = z.object({
+  providers: z.array(AuthProvider),
+});
+export type AuthProvidersResponse = z.infer<typeof AuthProvidersResponse>;
+
 export const AuthBeginResponse = z.object({
   redirect_url: z.string().url(),
 });
 export type AuthBeginResponse = z.infer<typeof AuthBeginResponse>;
+
+export const AuthLinkBeginRequest = z.object({
+  state: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),
+});
+export type AuthLinkBeginRequest = z.infer<typeof AuthLinkBeginRequest>;
+
+export const AuthLinkBeginResponse = z.object({
+  redirect_url: z.string().url(),
+});
+export type AuthLinkBeginResponse = z.infer<typeof AuthLinkBeginResponse>;
 
 export const AuthCallbackResponse = z.object({
   token: z.string(),
@@ -78,22 +115,53 @@ export const AuthCallbackResponse = z.object({
 });
 export type AuthCallbackResponse = z.infer<typeof AuthCallbackResponse>;
 
+export const UnlinkProviderResponse = z.object({
+  linked_providers: z.array(AuthProvider),
+});
+export type UnlinkProviderResponse = z.infer<typeof UnlinkProviderResponse>;
+
 // ---------- /me ----------
 
 export const MeResponse = z.object({
   user: UserPublic,
   profiles: z.array(ProfileSummary),
+  // Linked identity providers for this account (e.g. ['steam', 'discord']).
+  // Optional so older Workers stay valid under ADR-005.
+  linked_providers: z.array(AuthProvider).optional(),
 });
 export type MeResponse = z.infer<typeof MeResponse>;
 
 // ---------- Profiles ----------
 
-export const ProfileSort = z.enum(['top', 'new', 'hero', 'featured']);
+export const ProfileSort = z.enum(['top', 'new', 'trending', 'hero', 'featured']);
 export type ProfileSort = z.infer<typeof ProfileSort>;
 
 export const ListProfilesQuery = z.object({
   sort: ProfileSort.default('top'),
-  hero: z.string().optional(),
+  hero: z
+    .string()
+    .trim()
+    .max(40)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
+  tags: z
+    .union([z.string(), z.array(z.string())])
+    .optional()
+    .transform((v) => {
+      if (v === undefined) return undefined;
+      const raw = Array.isArray(v) ? v.flatMap((s) => s.split(',')) : v.split(',');
+      const cleaned = Array.from(
+        new Set(raw.map((s) => s.trim().toLowerCase()).filter(Boolean))
+      );
+      return cleaned.length > 0 ? cleaned : undefined;
+    })
+    .pipe(z.array(ProfileTagSchema).max(MAX_PROFILE_TAGS).optional()),
+  q: z
+    .string()
+    .trim()
+    .max(100)
+    .optional()
+    .transform((v) => (v && v.length > 0 ? v : undefined)),
   hideNsfw: z
     .union([z.boolean(), z.enum(['true', 'false'])])
     .optional()
@@ -118,6 +186,11 @@ export const PublishRequest = z.object({
   description: z.string().trim().max(1000).optional(),
   // mp1:<base64url(gzip(json))> share code; max ~16 KB after decode (validated).
   share_code: z.string().min(1).max(64 * 1024),
+  tags: z
+    .array(ProfileTagSchema)
+    .max(MAX_PROFILE_TAGS)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
 });
 export type PublishRequest = z.infer<typeof PublishRequest>;
 
@@ -133,6 +206,11 @@ export type PublishResponse = z.infer<typeof PublishResponse>;
 export const UpdateProfileRequest = z.object({
   title: z.string().trim().min(1).max(80).optional(),
   description: z.string().trim().max(1000).nullable().optional(),
+  tags: z
+    .array(ProfileTagSchema)
+    .max(MAX_PROFILE_TAGS)
+    .transform((arr) => Array.from(new Set(arr)))
+    .optional(),
 });
 export type UpdateProfileRequest = z.infer<typeof UpdateProfileRequest>;
 

@@ -66,8 +66,11 @@ jobs:
             package/dist/schemas.d.ts \
             package/dist/heroes.js \
             package/dist/heroes.d.ts \
+            package/dist/tags.js \
+            package/dist/tags.d.ts \
             package/src/schemas.ts \
-            package/src/heroes.ts; do
+            package/src/heroes.ts \
+            package/src/tags.ts; do
             echo "$CONTENTS" | grep -qx "$expected" || { echo "Missing $expected in $TARBALL" >&2; exit 1; }
           done
           rm -rf /tmp/social-types-verify && mkdir -p /tmp/social-types-verify
