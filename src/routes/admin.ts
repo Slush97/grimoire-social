@@ -314,14 +314,14 @@ adminRoutes.post('/backfill-derived', async (c) => {
   let skipped = 0;
   const failures: Array<{ id: string; error: string }> = [];
 
-  type Row = { id: string; title: string; profile_blob: ArrayBuffer; created_at: number };
+  type Row = { id: string; title: string; profile_blob: ArrayBuffer; created_at: number; updated_at: number };
   for (;;) {
     // Keyset pagination on (created_at, id) so we don't drift if rows mutate
     // mid-walk. Only walks non-deleted rows.
     const stmt = cursorCreatedAt === null
       ? c.env.DB
           .prepare(
-            `SELECT id, title, profile_blob, created_at
+            `SELECT id, title, profile_blob, created_at, updated_at
                FROM published_profiles
               WHERE deleted_at IS NULL
               ORDER BY created_at ASC, id ASC
@@ -330,7 +330,7 @@ adminRoutes.post('/backfill-derived', async (c) => {
           .bind(PAGE)
       : c.env.DB
           .prepare(
-            `SELECT id, title, profile_blob, created_at
+            `SELECT id, title, profile_blob, created_at, updated_at
                FROM published_profiles
               WHERE deleted_at IS NULL
                 AND (created_at > ? OR (created_at = ? AND id > ?))
@@ -343,42 +343,61 @@ adminRoutes.post('/backfill-derived', async (c) => {
     const rows: Row[] = page.results;
     if (rows.length === 0) break;
 
-    for (const row of rows) {
+    for (const initialRow of rows) {
       try {
-        // Re-encode the gzipped blob as a share code so we can reuse the
-        // same parser the publish path uses (which enforces inflated size
-        // cap and validates structure).
-        const blobBytes = new Uint8Array(row.profile_blob);
-        const shareCode = `${PORTABLE_PROFILE_SHARE_PREFIX}${base64urlEncode(blobBytes)}`;
-        const portable = await parsePortableProfile(shareCode);
-        const derived = derivePortableMetadata(portable, row.title);
-        const thumbnailUrlsJson = derived.thumbnail_urls.length > 0
-          ? JSON.stringify(derived.thumbnail_urls)
-          : null;
-        const heroesJson = derived.heroes.length > 0
-          ? JSON.stringify(derived.heroes)
-          : null;
-        await c.env.DB.batch([c.env.DB
-          .prepare(
-            `UPDATE published_profiles
-                SET thumbnail_urls = ?, heroes = ?, primary_hero = ?, has_nsfw = ?, mod_count = ?,
-                    mod_submission_ids = ?
-              WHERE id = ? AND deleted_at IS NULL`
-          )
-          .bind(
-            thumbnailUrlsJson,
-            heroesJson,
-            derived.primary_hero,
-            derived.has_nsfw ? 1 : 0,
-            derived.mod_count,
-            derived.mod_submission_ids.length ? JSON.stringify(derived.mod_submission_ids) : null,
-            row.id
-          ), ...syncProfileIndexes(c.env.DB, row.id)]);
-        updated++;
+        let current: Row | null = initialRow;
+        let saved = false;
+        for (let attempt = 0; attempt < 3 && current; attempt++) {
+          // Re-encode the gzipped blob as a share code so we can reuse the
+          // same parser the publish path uses (which enforces inflated size
+          // cap and validates structure).
+          const blobBytes = new Uint8Array(current.profile_blob);
+          const shareCode = `${PORTABLE_PROFILE_SHARE_PREFIX}${base64urlEncode(blobBytes)}`;
+          const portable = await parsePortableProfile(shareCode);
+          const derived = derivePortableMetadata(portable, current.title);
+          const thumbnailUrlsJson = derived.thumbnail_urls.length > 0
+            ? JSON.stringify(derived.thumbnail_urls)
+            : null;
+          const heroesJson = derived.heroes.length > 0
+            ? JSON.stringify(derived.heroes)
+            : null;
+          const [updateRes] = await c.env.DB.batch([c.env.DB
+            .prepare(
+              `UPDATE published_profiles
+                  SET thumbnail_urls = ?, heroes = ?, primary_hero = ?, has_nsfw = ?, mod_count = ?,
+                      mod_submission_ids = ?
+                WHERE id = ? AND deleted_at IS NULL AND updated_at = ?`
+            )
+            .bind(
+              thumbnailUrlsJson,
+              heroesJson,
+              derived.primary_hero,
+              derived.has_nsfw ? 1 : 0,
+              derived.mod_count,
+              derived.mod_submission_ids.length ? JSON.stringify(derived.mod_submission_ids) : null,
+              current.id,
+              current.updated_at
+            ), ...syncProfileIndexes(c.env.DB, current.id)]);
+          if ((updateRes.meta.changes ?? 0) > 0) {
+            saved = true;
+            break;
+          }
+          // Row changed concurrently (e.g. PUT /contents or delete); refetch latest snapshot.
+          current = await c.env.DB
+            .prepare(
+              `SELECT id, title, profile_blob, created_at, updated_at
+                 FROM published_profiles
+                WHERE id = ? AND deleted_at IS NULL`
+            )
+            .bind(current.id)
+            .first<Row>();
+        }
+        if (saved) updated++;
+        else skipped++;
       } catch (err) {
         skipped++;
         failures.push({
-          id: row.id,
+          id: initialRow.id,
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -595,17 +614,33 @@ adminRoutes.get('/profiles', async (c) => {
 // resolved as 'deleted' or 'banned').
 adminRoutes.post('/profiles/:id/undelete', async (c) => {
   const id = c.req.param('id');
+  const existing = await c.env.DB
+    .prepare(
+      `SELECT p.deleted_at, u.banned_at
+         FROM published_profiles p
+         JOIN users u ON u.id = p.owner_user_id
+        WHERE p.id = ?`
+    )
+    .bind(id)
+    .first<{ deleted_at: number | null; banned_at: number | null }>();
+  if (!existing || existing.deleted_at === null) {
+    return c.json({ error: 'not found or not deleted' }, 404);
+  }
+  if (existing.banned_at !== null) {
+    return c.json({ error: 'cannot undelete profile of a banned or deleted user' }, 409);
+  }
   const [result] = await c.env.DB.batch([c.env.DB
     .prepare(
       `UPDATE published_profiles
           SET deleted_at = NULL, deletion_reason = NULL, updated_at = ?
-        WHERE id = ? AND deleted_at IS NOT NULL`
+        WHERE id = ? AND deleted_at IS NOT NULL
+          AND EXISTS (SELECT 1 FROM users u WHERE u.id = published_profiles.owner_user_id AND u.banned_at IS NULL)`
     )
     .bind(Math.floor(Date.now() / 1000), id),
     ...syncProfileIndexes(c.env.DB, id),
   ]);
   if ((result.meta.changes ?? 0) === 0) {
-    return c.json({ error: 'not found or not deleted' }, 404);
+    return c.json({ error: 'cannot undelete profile' }, 409);
   }
   return c.json({ ok: true });
 });

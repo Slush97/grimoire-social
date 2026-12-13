@@ -3,6 +3,7 @@
 
 import { Hono } from 'hono';
 import type { Env, Variables } from '../env';
+import { isDiscordConfigured } from '../env';
 import { requireAuth } from '../middleware/auth';
 import { AuthProvider, type MeResponse, type ProfileSummary, type UnlinkProviderResponse } from '../shared/schemas';
 import { listUserProviders, unlinkCredentialFromUser } from '../db/queries';
@@ -79,7 +80,8 @@ meRoutes.get('/', async (c) => {
 meRoutes.delete('/providers/:provider', async (c) => {
   const provider = AuthProvider.safeParse(c.req.param('provider'));
   if (!provider.success) return c.json({ error: 'invalid provider' }, 400);
-  const result = await unlinkCredentialFromUser(c.env, c.get('user')!.id, provider.data);
+  const enabledProviders: AuthProvider[] = isDiscordConfigured(c.env) ? ['steam', 'discord'] : ['steam'];
+  const result = await unlinkCredentialFromUser(c.env, c.get('user')!.id, provider.data, enabledProviders);
   if (result.status === 'last_provider') {
     return c.json({ error: 'Cannot unlink your only sign-in method' }, 400);
   }
@@ -141,14 +143,21 @@ meRoutes.delete('/', async (c) => {
   // ON DELETE CASCADE — D1 doesn't guarantee foreign_keys is on per session,
   // so the FK declarations stay as documentation but the code is correct
   // either way.
+  // Reassign soft-deleted profiles to a non-PII tombstone user so deleting the
+  // user row succeeds with D1 foreign keys enabled (published_profiles.owner_user_id
+  // references users(id)) while preserving soft-deleted rows per ADR-014.
   await c.env.DB.batch([
     ...deleteUserProfileIndexes(c.env.DB, user.id),
-    // Soft-delete this user's published profiles (ADR-014). Keep the
-    // artifacts so other users' import history stays coherent.
+    c.env.DB.prepare(
+      `INSERT OR IGNORE INTO users (id, display_name, avatar_url, created_at, banned_at)
+       VALUES ('usr_deleted', 'Deleted User', NULL, 0, 0)`
+    ),
     c.env.DB
       .prepare(
-        `UPDATE published_profiles SET deleted_at = ?
-          WHERE owner_user_id = ? AND deleted_at IS NULL`
+        `UPDATE published_profiles
+            SET owner_user_id = 'usr_deleted',
+                deleted_at = COALESCE(deleted_at, ?)
+          WHERE owner_user_id = ?`
       )
       .bind(now, user.id),
     // Catch-all for any like row Phase 1 didn't see (concurrent insert).
@@ -160,11 +169,11 @@ meRoutes.delete('/', async (c) => {
           WHERE reporter_user_id = ? AND resolved_at IS NULL`
       )
       .bind(now, user.id),
-    // Explicit credential delete — works whether FK cascade fires or not.
+    // Explicit credential delete: works whether FK cascade fires or not.
     c.env.DB
       .prepare(`DELETE FROM identity_credentials WHERE user_id = ?`)
       .bind(user.id),
-    // Finally the user row.
+    // Finally hard-delete the user row.
     c.env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(user.id),
   ]);
 

@@ -18,15 +18,17 @@ CREATE TABLE profile_heroes (
 CREATE INDEX idx_profile_heroes_profile ON profile_heroes(profile_id);
 
 INSERT OR IGNORE INTO profile_heroes (profile_id, hero)
-SELECT p.id, j.value FROM published_profiles p,
+SELECT p.id, j.value FROM published_profiles p
+JOIN users u ON u.id = p.owner_user_id AND u.banned_at IS NULL,
   json_each(CASE WHEN json_valid(p.heroes) THEN
     CASE WHEN json_type(p.heroes) = 'array' THEN p.heroes ELSE '[]' END
     ELSE '[]' END) j
 WHERE p.deleted_at IS NULL AND j.type = 'text';
 
 INSERT OR IGNORE INTO profile_heroes (profile_id, hero)
-SELECT id, primary_hero FROM published_profiles
-WHERE deleted_at IS NULL AND primary_hero IS NOT NULL;
+SELECT p.id, p.primary_hero FROM published_profiles p
+JOIN users u ON u.id = p.owner_user_id AND u.banned_at IS NULL
+WHERE p.deleted_at IS NULL AND p.primary_hero IS NOT NULL;
 
 CREATE VIRTUAL TABLE published_profiles_fts USING fts5(
   profile_id UNINDEXED, title, description, owner_name, tags, heroes,
@@ -37,4 +39,15 @@ INSERT INTO published_profiles_fts (profile_id, title, description, owner_name, 
 SELECT p.id, p.title, p.description, u.display_name, NULL,
   (SELECT group_concat(hero, ' ') FROM profile_heroes WHERE profile_id = p.id)
 FROM published_profiles p JOIN users u ON u.id = p.owner_user_id
-WHERE p.deleted_at IS NULL;
+WHERE p.deleted_at IS NULL AND u.banned_at IS NULL;
+
+CREATE TABLE oauth_states (
+  token TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  user_id TEXT,
+  provider_user_id TEXT,
+  client_state TEXT,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX idx_oauth_states_expires ON oauth_states(expires_at);

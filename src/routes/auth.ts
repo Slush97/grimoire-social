@@ -8,8 +8,8 @@ import type { Env, Variables } from '../env';
 import { isDiscordConfigured } from '../env';
 import { requireAuth } from '../middleware/auth';
 import {
-  AuthProvider, AuthLinkBeginRequest,
-  type AuthProvidersResponse, type AuthLinkBeginResponse,
+  AuthProvider, AuthLinkBeginRequest, AuthLinkCompleteRequest,
+  type AuthProvidersResponse, type AuthLinkBeginResponse, type AuthLinkCompleteResponse,
 } from '../shared/schemas';
 import { buildDiscordAuthorizeUrl, exchangeDiscordCode, fetchDiscordUser } from '../auth/discordOAuth';
 import { rateLimitOrFail } from '../middleware/rateLimit';
@@ -35,46 +35,99 @@ const STATE_RE = /^[A-Za-z0-9_-]{16,128}$/;
 
 type OAuthState =
   | { kind: 'login'; provider: 'discord'; clientState?: string }
-  | { kind: 'link'; provider: AuthProvider; userId: string; clientState: string };
+  | { kind: 'link'; provider: AuthProvider; userId: string; clientState: string }
+  | { kind: 'link_confirm'; provider: AuthProvider; userId: string; providerUserId: string; clientState: string };
+
+const OAUTH_STATE_TTL_SEC = 600;
+const LINK_CONFIRM_TTL_SEC = 180;
 
 function randomToken(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(32));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-async function consumeOAuthState(env: Env, token: string | null): Promise<OAuthState | null> {
-  if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
-  const key = `oauth_state:${token}`;
-  const raw = await env.SESSIONS.get(key);
-  await env.SESSIONS.delete(key);
-  if (!raw) return null;
-  try {
-    const data: unknown = JSON.parse(raw);
-    if (typeof data !== 'object' || data === null || !('kind' in data) || !('provider' in data)) return null;
-    const clientState = 'clientState' in data ? data.clientState : undefined;
-    if (clientState !== undefined && (typeof clientState !== 'string' || !STATE_RE.test(clientState))) return null;
-    if (data.kind === 'login' && data.provider === 'discord') {
-      return { kind: 'login', provider: 'discord', clientState };
-    }
-    const provider = AuthProvider.safeParse(data.provider);
-    if (data.kind === 'link' && provider.success && 'userId' in data
-      && typeof data.userId === 'string' && data.userId && typeof clientState === 'string') {
-      return { kind: 'link', provider: provider.data, userId: data.userId, clientState };
-    }
-    return null;
-  } catch {
-    return null;
-  }
+async function storeOAuthState(env: Env, token: string, entry: OAuthState, ttlSec: number): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM oauth_states WHERE expires_at <= ?').bind(now),
+    env.DB.prepare(
+      `INSERT INTO oauth_states (token, kind, provider, user_id, provider_user_id, client_state, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      token,
+      entry.kind,
+      entry.provider,
+      entry.kind === 'login' ? null : entry.userId,
+      entry.kind === 'link_confirm' ? entry.providerUserId : null,
+      entry.clientState ?? null,
+      now + ttlSec
+    ),
+  ]);
 }
 
-function linkDoneUrl(provider: AuthProvider, clientState: string, status: LinkCredentialResult | 'cancelled'): string {
+async function consumeOAuthState(env: Env, token: string | null): Promise<OAuthState | null> {
+  if (!token || !/^[a-f0-9]{64}$/.test(token)) return null;
+  const now = Math.floor(Date.now() / 1000);
+  const deleted = await env.DB.prepare(
+    `DELETE FROM oauth_states
+      WHERE token = ? AND expires_at > ?
+     RETURNING kind, provider, user_id, provider_user_id, client_state`
+  ).bind(token, now).all<{
+    kind: string;
+    provider: string;
+    user_id: string | null;
+    provider_user_id: string | null;
+    client_state: string | null;
+  }>();
+  const row = deleted.results[0];
+  if (!row) return null;
+  const clientState = row.client_state ?? undefined;
+  if (clientState !== undefined && !STATE_RE.test(clientState)) return null;
+  if (row.kind === 'login' && row.provider === 'discord') {
+    return { kind: 'login', provider: 'discord', clientState };
+  }
+  const provider = AuthProvider.safeParse(row.provider);
+  if (row.kind === 'link' && provider.success && row.user_id && typeof clientState === 'string') {
+    return { kind: 'link', provider: provider.data, userId: row.user_id, clientState };
+  }
+  if (
+    row.kind === 'link_confirm' &&
+    provider.success &&
+    row.user_id &&
+    row.provider_user_id &&
+    typeof clientState === 'string'
+  ) {
+    return {
+      kind: 'link_confirm',
+      provider: provider.data,
+      userId: row.user_id,
+      providerUserId: row.provider_user_id,
+      clientState,
+    };
+  }
+  return null;
+}
+
+function linkDoneUrl(
+  provider: AuthProvider,
+  clientState: string,
+  outcome: { code: string } | { status: 'cancelled' }
+): string {
   const target = new URL('grimoire://auth/link-done');
-  target.searchParams.set('status', status === 'linked' ? 'ok'
-    : status === 'conflict_other_user' ? 'conflict'
-    : status === 'already_linked_self' ? 'already_linked' : status);
+  if ('code' in outcome) {
+    target.searchParams.set('code', outcome.code);
+  } else {
+    target.searchParams.set('status', outcome.status);
+  }
   target.searchParams.set('provider', provider);
   target.searchParams.set('state', clientState);
   return target.toString();
+}
+
+function mapLinkStatus(status: LinkCredentialResult): AuthLinkCompleteResponse['status'] {
+  return status === 'linked' ? 'ok'
+    : status === 'conflict_other_user' ? 'conflict'
+    : 'already_linked';
 }
 
 async function findLinkUser(env: Env, userId: string): Promise<UserRow | null> {
@@ -96,7 +149,7 @@ authRoutes.get('/discord/begin', async (c) => {
   if (clientState !== undefined && !STATE_RE.test(clientState)) return c.json({ error: 'invalid state' }, 400);
   const state = randomToken();
   const entry: OAuthState = { kind: 'login', provider: 'discord', clientState };
-  await c.env.SESSIONS.put(`oauth_state:${state}`, JSON.stringify(entry), { expirationTtl: 600 });
+  await storeOAuthState(c.env, state, entry, OAUTH_STATE_TTL_SEC);
   const url = buildDiscordAuthorizeUrl({
     clientId: c.env.DISCORD_CLIENT_ID!, redirectUri: c.env.DISCORD_REDIRECT_URI!, state,
   });
@@ -112,7 +165,7 @@ authRoutes.get('/discord/callback', async (c) => {
   if (!entry || entry.provider !== 'discord') return c.json({ error: 'invalid OAuth state' }, 400);
   if (params.has('error')) {
     return entry.kind === 'link'
-      ? c.redirect(linkDoneUrl('discord', entry.clientState, 'cancelled'), 302)
+      ? c.redirect(linkDoneUrl('discord', entry.clientState, { status: 'cancelled' }), 302)
       : c.json({ error: 'Discord sign-in cancelled' }, 400);
   }
   const code = params.get('code');
@@ -128,10 +181,20 @@ authRoutes.get('/discord/callback', async (c) => {
     const user = await findLinkUser(c.env, entry.userId);
     if (!user) return c.json({ error: 'account not found' }, 404);
     if (user.banned_at !== null) return c.json({ error: 'account banned' }, 403);
-    const status = await linkCredentialToUser(c.env, {
-      userId: user.id, provider: 'discord', providerUserId: discordUser.id,
-    });
-    return c.redirect(linkDoneUrl('discord', entry.clientState, status), 302);
+    const confirmCode = randomToken();
+    await storeOAuthState(
+      c.env,
+      confirmCode,
+      {
+        kind: 'link_confirm',
+        provider: 'discord',
+        userId: user.id,
+        providerUserId: discordUser.id,
+        clientState: entry.clientState,
+      },
+      LINK_CONFIRM_TTL_SEC
+    );
+    return c.redirect(linkDoneUrl('discord', entry.clientState, { code: confirmCode }), 302);
   }
 
   let user = await findUserByCredential(c.env, 'discord', discordUser.id);
@@ -178,11 +241,45 @@ authRoutes.post('/:provider/link/begin', requireAuth, async (c) => {
   }
   const state = randomToken();
   const entry: OAuthState = { kind: 'link', provider: provider.data, userId: user.id, clientState: parsed.data.state };
-  await c.env.SESSIONS.put(`oauth_state:${state}`, JSON.stringify(entry), { expirationTtl: 600 });
+  await storeOAuthState(c.env, state, entry, OAUTH_STATE_TTL_SEC);
   const redirect_url = provider.data === 'discord'
     ? buildDiscordAuthorizeUrl({ clientId: c.env.DISCORD_CLIENT_ID!, redirectUri: c.env.DISCORD_REDIRECT_URI!, state })
     : buildRedirectUrl({ realm: c.env.STEAM_REALM, returnTo: `${c.env.STEAM_RETURN_TO}?link=${encodeURIComponent(state)}` });
   const body: AuthLinkBeginResponse = { redirect_url };
+  return c.json(body);
+});
+
+authRoutes.post('/link/complete', requireAuth, async (c) => {
+  const user = c.get('user')!;
+  const limited = await rateLimitOrFail(c, c.env.AUTH_RL, `link:${user.id}`, 60);
+  if (limited) return limited;
+  const parsed = AuthLinkCompleteRequest.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'invalid request', issues: parsed.error.flatten() }, 400);
+  const now = Math.floor(Date.now() / 1000);
+  const deleted = await c.env.DB.prepare(
+    `DELETE FROM oauth_states
+      WHERE token = ? AND kind = 'link_confirm' AND user_id = ? AND client_state = ? AND expires_at > ?
+     RETURNING provider, provider_user_id`
+  ).bind(parsed.data.code, user.id, parsed.data.state, now).all<{
+    provider: string;
+    provider_user_id: string;
+  }>();
+  const row = deleted.results[0];
+  const provider = row ? AuthProvider.safeParse(row.provider) : null;
+  if (!row || !provider?.success || !row.provider_user_id) {
+    return c.json({ error: 'invalid or expired link confirmation' }, 400);
+  }
+  const result = await linkCredentialToUser(c.env, {
+    userId: user.id,
+    provider: provider.data,
+    providerUserId: row.provider_user_id,
+  });
+  const linked_providers = await listUserProviders(c.env, user.id);
+  const body: AuthLinkCompleteResponse = {
+    status: mapLinkStatus(result),
+    provider: provider.data,
+    linked_providers,
+  };
   return c.json(body);
 });
 
@@ -240,10 +337,20 @@ authRoutes.get('/steam/callback', async (c) => {
     const user = await findLinkUser(c.env, entry.userId);
     if (!user) return c.json({ error: 'account not found' }, 404);
     if (user.banned_at !== null) return c.json({ error: 'account banned' }, 403);
-    const status = await linkCredentialToUser(c.env, {
-      userId: user.id, provider: 'steam', providerUserId: verified.steamid64,
-    });
-    return c.redirect(linkDoneUrl('steam', entry.clientState, status), 302);
+    const confirmCode = randomToken();
+    await storeOAuthState(
+      c.env,
+      confirmCode,
+      {
+        kind: 'link_confirm',
+        provider: 'steam',
+        userId: user.id,
+        providerUserId: verified.steamid64,
+        clientState: entry.clientState,
+      },
+      LINK_CONFIRM_TTL_SEC
+    );
+    return c.redirect(linkDoneUrl('steam', entry.clientState, { code: confirmCode }), 302);
   }
   const verified = await verifyCallback(params);
   if (!verified) {

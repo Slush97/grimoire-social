@@ -108,6 +108,19 @@ export const AuthLinkBeginResponse = z.object({
 });
 export type AuthLinkBeginResponse = z.infer<typeof AuthLinkBeginResponse>;
 
+export const AuthLinkCompleteRequest = z.object({
+  code: z.string().regex(/^[a-f0-9]{64}$/),
+  state: z.string().regex(/^[A-Za-z0-9_-]{16,128}$/),
+});
+export type AuthLinkCompleteRequest = z.infer<typeof AuthLinkCompleteRequest>;
+
+export const AuthLinkCompleteResponse = z.object({
+  status: z.enum(['ok', 'conflict', 'already_linked']),
+  provider: AuthProvider,
+  linked_providers: z.array(AuthProvider),
+});
+export type AuthLinkCompleteResponse = z.infer<typeof AuthLinkCompleteResponse>;
+
 export const AuthCallbackResponse = z.object({
   token: z.string(),
   expires_at: z.number().int(),

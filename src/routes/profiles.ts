@@ -89,18 +89,18 @@ profileRoutes.get('/', async (c) => {
 
   // Build ORDER BY clause. We rely on the partial indexes from migration 0001
   // for top/new/featured; trending uses a recency-weighted like decay.
-  let orderBy = 'p.like_count DESC, p.created_at DESC';
+  let orderBy = 'p.like_count DESC, p.created_at DESC, p.id ASC';
   const orderBinds: unknown[] = [];
-  if (sort === 'new') orderBy = 'p.created_at DESC';
-  if (sort === 'featured') orderBy = 'p.is_featured DESC, p.updated_at DESC';
+  if (sort === 'new') orderBy = 'p.created_at DESC, p.id ASC';
+  if (sort === 'featured') orderBy = 'p.is_featured DESC, p.updated_at DESC, p.id ASC';
   if (sort === 'trending') {
     const nowSec = Math.floor(Date.now() / 1000);
     orderBy =
-      '(CAST(p.like_count + 1 AS REAL) / ((CASE WHEN ? > p.created_at THEN (? - p.created_at) / 86400.0 ELSE 0.0 END) + 3.0)) DESC, p.created_at DESC';
+      '(CAST(p.like_count + 1 AS REAL) / ((CASE WHEN ? > p.created_at THEN (? - p.created_at) / 86400.0 ELSE 0.0 END) + 3.0)) DESC, p.created_at DESC, p.id ASC';
     orderBinds.push(nowSec, nowSec);
   }
 
-  const conditions: string[] = ['p.deleted_at IS NULL'];
+  const conditions: string[] = ['p.deleted_at IS NULL', 'u.banned_at IS NULL'];
   const binds: unknown[] = [];
   if (hero) {
     conditions.push('EXISTS (SELECT 1 FROM profile_heroes ph WHERE ph.profile_id = p.id AND ph.hero = ?)');
@@ -210,7 +210,7 @@ profileRoutes.get('/:id', async (c) => {
               u.id AS owner_id, u.display_name AS owner_name, u.avatar_url AS owner_avatar
          FROM published_profiles p
          JOIN users u ON u.id = p.owner_user_id
-        WHERE p.id = ? AND p.deleted_at IS NULL`
+        WHERE p.id = ? AND p.deleted_at IS NULL AND u.banned_at IS NULL`
     )
     .bind(id)
     .first<{
@@ -390,7 +390,7 @@ async function updatePublishedProfile(
               u.id AS owner_id, u.display_name AS owner_name, u.avatar_url AS owner_avatar
          FROM published_profiles p
          JOIN users u ON u.id = p.owner_user_id
-        WHERE p.id = ? AND p.deleted_at IS NULL`
+        WHERE p.id = ? AND p.deleted_at IS NULL AND u.banned_at IS NULL`
     )
     .bind(id)
     .first<{

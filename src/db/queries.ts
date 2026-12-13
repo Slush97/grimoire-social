@@ -128,18 +128,29 @@ export async function linkCredentialToUser(
 }
 
 export async function unlinkCredentialFromUser(
-  env: Env, userId: string, provider: AuthProvider
+  env: Env,
+  userId: string,
+  provider: AuthProvider,
+  enabledProviders: readonly AuthProvider[] = ['steam', 'discord']
 ): Promise<{ status: 'unlinked' | 'last_provider' | 'not_linked'; linked_providers: AuthProvider[] }> {
   const providers = await listUserProviders(env, userId);
   if (!providers.includes(provider)) return { status: 'not_linked', linked_providers: providers };
-  if (providers.length <= 1) return { status: 'last_provider', linked_providers: providers };
+  const otherEnabled = enabledProviders.filter((p) => p !== provider);
+  if (!providers.some((p) => otherEnabled.includes(p))) {
+    return { status: 'last_provider', linked_providers: providers };
+  }
 
-  // Recheck inside the DELETE so concurrent unlinks cannot remove the last provider.
+  // Recheck inside the DELETE so concurrent unlinks cannot remove the last
+  // currently enabled sign-in method.
+  const placeholders = otherEnabled.map(() => '?').join(', ');
   const deleted = await env.DB.prepare(
     `DELETE FROM identity_credentials WHERE user_id = ? AND provider = ?
-       AND EXISTS (SELECT 1 FROM identity_credentials WHERE user_id = ? AND provider <> ?)
+       AND EXISTS (
+         SELECT 1 FROM identity_credentials
+          WHERE user_id = ? AND provider IN (${placeholders})
+       )
        RETURNING provider`
-  ).bind(userId, provider, userId, provider).all<{ provider: string }>();
+  ).bind(userId, provider, userId, ...otherEnabled).all<{ provider: string }>();
   const remaining = await listUserProviders(env, userId);
   return {
     status: deleted.results.length > 0 ? 'unlinked' : remaining.includes(provider) ? 'last_provider' : 'not_linked',

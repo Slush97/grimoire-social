@@ -37,8 +37,8 @@ const encode = (value) => `mp1:${gzipSync(JSON.stringify(value)).toString('base6
 function fixture(t, { migrate = true } = {}) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
-  // Exercise cleanup without SQLite's FK cascades, as required for D1.
-  db.exec('PRAGMA foreign_keys = OFF');
+  // Exercise cleanup with SQLite FK enforcement enabled (matching D1's default).
+  db.exec('PRAGMA foreign_keys = ON');
   for (const file of migrationFiles.filter((name) => migrate || !name.startsWith('0005'))) {
     db.exec(readFileSync(new URL(file, migrations), 'utf8'));
   }
@@ -440,4 +440,46 @@ test('a failed index write rolls back the profile insert in the same batch', asy
   for (const table of ['published_profiles', 'profile_tags', 'profile_heroes', 'published_profiles_fts']) {
     assert.equal(f.db.prepare(`SELECT count(*) AS n FROM ${table}`).get().n, 0);
   }
+});
+
+test('undelete refuses to restore a banned user profile and public reads exclude banned owners', async (t) => {
+  const f = fixture(t);
+  const created = await f.publish({ title: 'Banned User Pack' });
+  assert.equal((await f.admin('/users/owner/ban', { banned: true })).status, 200);
+  const undeleteRes = await f.admin(`/profiles/${created.id}/undelete`);
+  assert.equal(undeleteRes.status, 409);
+  assert.equal((await f.list()).total, 0);
+  assert.equal((await f.request(`/profiles/${created.id}`)).status, 404);
+  // Even if deleted_at were cleared out-of-band, public list/detail exclude banned owners.
+  f.db.prepare('UPDATE published_profiles SET deleted_at = NULL WHERE id = ?').run(created.id);
+  assert.equal((await f.list()).total, 0);
+  assert.equal((await f.request(`/profiles/${created.id}`)).status, 404);
+});
+
+test('backfill-derived retries instead of overwriting a concurrent contents replacement', async (t) => {
+  const f = fixture(t);
+  const created = await f.publish({ title: 'Race Pack', share_code: encode(portable([mod('Haze', 1)])) });
+  const base = f.env.DB;
+  let injected = false;
+  f.env.DB = {
+    ...base,
+    batch(stmts) {
+      if (!injected) {
+        injected = true;
+        // Simulate a concurrent PUT /contents advancing updated_at and replacing the blob.
+        const newerBlob = gzipSync(JSON.stringify(portable([mod('Abrams', 99)])));
+        f.db.prepare('UPDATE published_profiles SET profile_blob = ?, updated_at = updated_at + 10 WHERE id = ?')
+          .run(newerBlob, created.id);
+      }
+      return base.batch(stmts);
+    },
+  };
+  const res = await f.admin('/backfill-derived');
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.updated, 1);
+  assert.deepEqual(body.failures, []);
+  const detail = await f.list({ hero: 'Abrams' });
+  assert.equal(detail.total, 1);
+  assert.deepEqual(detail.profiles[0].mod_submission_ids, [99]);
 });

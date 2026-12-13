@@ -9,7 +9,7 @@ import { meRoutes } from '../src/routes/me.ts';
 import { isDiscordConfigured } from '../src/env.ts';
 import { buildDiscordAuthorizeUrl, exchangeDiscordCode, fetchDiscordUser } from '../src/auth/discordOAuth.ts';
 import { linkCredentialToUser, listUserProviders, unlinkCredentialFromUser } from '../src/db/queries.ts';
-import { AuthProvidersResponse, AuthLinkBeginResponse, MeResponse, UnlinkProviderResponse } from '../packages/social-types/src/schemas.ts';
+import { AuthProvidersResponse, AuthLinkBeginResponse, AuthLinkCompleteResponse, MeResponse, UnlinkProviderResponse } from '../packages/social-types/src/schemas.ts';
 import { sqliteD1 } from './helpers/d1.mjs';
 
 const app = new Hono();
@@ -23,6 +23,7 @@ const migrations = new URL('../migrations/', import.meta.url);
 function fixture(t, { configured = true } = {}) {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
+  db.exec('PRAGMA foreign_keys = ON');
   for (const file of readdirSync(migrations).filter((name) => name.endsWith('.sql')).sort()) {
     db.exec(readFileSync(new URL(file, migrations), 'utf8'));
   }
@@ -106,7 +107,9 @@ function fixture(t, { configured = true } = {}) {
     'openid.mode': 'id_res', 'openid.claimed_id': `https://steamcommunity.com/openid/id/${STEAM_ID}`,
     ...extra,
   })}`);
-  return { db, env, sessions, puts, deleted, rateKeys, calls, discord, request, seed, beginLogin, callback, beginLink, steamCallback };
+  const completeLink = (token, code, state = CLIENT_STATE) =>
+    request('/auth/link/complete', { method: 'POST', token, body: { code, state } });
+  return { db, env, sessions, puts, deleted, rateKeys, calls, discord, request, seed, beginLogin, callback, beginLink, steamCallback, completeLink };
 }
 
 function redirect(response, path = '/done') {
@@ -169,8 +172,8 @@ test('Discord login creates one user, mints a session, echoes client state, and 
   const state = await f.beginLogin();
   assert.match(state, /^[a-f0-9]{64}$/);
   assert.notEqual(state, CLIENT_STATE);
-  assert.deepEqual(JSON.parse(f.sessions.get(`oauth_state:${state}`)), { kind: 'login', provider: 'discord', clientState: CLIENT_STATE });
-  assert.deepEqual(f.puts[0].options, { expirationTtl: 600 });
+  const stored = f.db.prepare('SELECT kind, provider, client_state FROM oauth_states WHERE token = ?').get(state);
+  assert.deepEqual({ ...stored }, { kind: 'login', provider: 'discord', client_state: CLIENT_STATE });
   const params = redirect(await f.callback(state));
   assert.equal(params.get('state'), CLIENT_STATE);
   assert.match(params.get('token'), /^[a-f0-9]{64}$/);
@@ -178,8 +181,7 @@ test('Discord login creates one user, mints a session, echoes client state, and 
   assert.equal(String(session.exp), params.get('expires_at'));
   assert.ok(Math.abs(session.exp - Math.floor(Date.now() / 1000) - 2592000) <= 1);
   assert.equal(f.puts.at(-1).options.expirationTtl, 2592000);
-  assert.equal(f.sessions.has(`oauth_state:${state}`), false);
-  assert.ok(f.deleted.includes(`oauth_state:${state}`));
+  assert.equal(f.db.prepare('SELECT token FROM oauth_states WHERE token = ?').get(state), undefined);
   const user = f.db.prepare('SELECT * FROM users').get();
   assert.equal(user.id, session.user_id);
   assert.equal(user.display_name, 'Discord Name');
@@ -241,33 +243,60 @@ test('Discord upstream failures do not mint sessions and consume the state', asy
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 502 }));
   assert.equal((await f.callback(state)).status, 401);
   assert.equal((await f.callback(state)).status, 400);
-  assert.equal(f.puts.length, 1);
+  assert.equal(f.puts.length, 0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM oauth_states').get().count, 0);
   assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM users').get().count, 0);
 });
 
-test('linking Discord to Steam attaches the credential and exposes linked providers', async (t) => {
+test('linking Discord to Steam requires authenticated desktop confirmation before committing', async (t) => {
   const f = fixture(t);
   f.seed('steam-owner');
+  f.seed('other-user', 'steam', '76561198000000099');
   const state = await f.beginLink('discord', 'steam-owner');
   const params = redirect(await f.callback(state), '/link-done');
-  assert.deepEqual(Object.fromEntries(params), { status: 'ok', provider: 'discord', state: CLIENT_STATE });
-  assert.equal(f.puts.length, 1);
+  assert.equal(params.get('provider'), 'discord');
+  assert.equal(params.get('state'), CLIENT_STATE);
+  const code = params.get('code');
+  assert.match(code, /^[a-f0-9]{64}$/);
+  // Callback alone must NOT attach the credential yet.
+  assert.deepEqual(await listUserProviders(f.env, 'steam-owner'), ['steam']);
+  // Wrong user or wrong client state must be rejected without consuming the code.
+  assert.equal((await f.completeLink('other-user', code)).status, 400);
+  assert.equal((await f.completeLink('steam-owner', code, 'wrong-client-state-0123456')).status, 400);
+  assert.deepEqual(await listUserProviders(f.env, 'steam-owner'), ['steam']);
+  // Initiating session confirms with matching state and commits the link.
+  const complete = await f.completeLink('steam-owner', code);
+  assert.equal(complete.status, 200);
+  assert.deepEqual(AuthLinkCompleteResponse.parse(await complete.json()), {
+    status: 'ok', provider: 'discord', linked_providers: ['steam', 'discord'],
+  });
+  // Confirmation code is single-use.
+  assert.equal((await f.completeLink('steam-owner', code)).status, 400);
   const me = await f.request('/me', { token: 'steam-owner' });
   const data = MeResponse.parse(await me.json());
   assert.deepEqual(data.linked_providers, ['steam', 'discord']);
   assert.equal(data.user.display_name, 'steam-owner name');
-  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM users').get().count, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2);
   assert.equal((await f.callback(state)).status, 400);
   const login = redirect(await f.callback(await f.beginLogin()));
   assert.equal(JSON.parse(f.sessions.get(login.get('token'))).user_id, 'steam-owner');
 });
 
-test('linking Steam to Discord works and preserves the legacy Steam login path', async (t) => {
+test('linking Steam to Discord works with confirmation and preserves the legacy Steam login path', async (t) => {
   const f = fixture(t);
   f.seed('discord-owner', 'discord', f.discord.id);
   const link = await f.beginLink('steam', 'discord-owner');
   const params = redirect(await f.steamCallback(link), '/link-done');
-  assert.deepEqual(Object.fromEntries(params), { status: 'ok', provider: 'steam', state: CLIENT_STATE });
+  assert.equal(params.get('provider'), 'steam');
+  assert.equal(params.get('state'), CLIENT_STATE);
+  const code = params.get('code');
+  assert.match(code, /^[a-f0-9]{64}$/);
+  assert.equal(f.db.prepare('SELECT user_id FROM identity_credentials WHERE provider = ?').get('steam'), undefined);
+  const complete = await f.completeLink('discord-owner', code);
+  assert.equal(complete.status, 200);
+  assert.deepEqual(AuthLinkCompleteResponse.parse(await complete.json()), {
+    status: 'ok', provider: 'steam', linked_providers: ['discord', 'steam'],
+  });
   assert.equal(f.db.prepare('SELECT user_id FROM identity_credentials WHERE provider = ?').get('steam').user_id, 'discord-owner');
   assert.equal((await f.steamCallback(link)).status, 400);
   const login = redirect(await f.steamCallback(undefined, { state: CLIENT_STATE }));
@@ -281,14 +310,15 @@ test('credential conflicts never merge or overwrite either account', async (t) =
   const f = fixture(t);
   f.seed('steam-owner');
   f.seed('discord-owner', 'discord', f.discord.id);
-  const discordResult = redirect(await f.callback(await f.beginLink('discord', 'steam-owner')), '/link-done');
-  assert.equal(discordResult.get('status'), 'conflict');
-  const steamResult = redirect(await f.steamCallback(await f.beginLink('steam', 'discord-owner')), '/link-done');
-  assert.equal(steamResult.get('status'), 'conflict');
+  const discordCode = redirect(await f.callback(await f.beginLink('discord', 'steam-owner')), '/link-done').get('code');
+  const discordDone = await f.completeLink('steam-owner', discordCode);
+  assert.equal(AuthLinkCompleteResponse.parse(await discordDone.json()).status, 'conflict');
+  const steamCode = redirect(await f.steamCallback(await f.beginLink('steam', 'discord-owner')), '/link-done').get('code');
+  const steamDone = await f.completeLink('discord-owner', steamCode);
+  assert.equal(AuthLinkCompleteResponse.parse(await steamDone.json()).status, 'conflict');
   assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM users').get().count, 2);
   assert.equal(f.db.prepare('SELECT user_id FROM identity_credentials WHERE provider = ?').get('discord').user_id, 'discord-owner');
   assert.equal(f.db.prepare('SELECT user_id FROM identity_credentials WHERE provider = ?').get('steam').user_id, 'steam-owner');
-  assert.equal(f.puts.length, 2);
 });
 
 test('link begin requires authentication, a supported provider, valid JSON and an unlinked provider', async (t) => {
@@ -332,9 +362,9 @@ test('callbacks reject wrong-provider, malformed and missing stored state', asyn
   assert.equal((await f.callback(discordState)).status, 400);
   assert.equal((await f.steamCallback('a'.repeat(64))).status, 400);
   const loginState = await f.beginLogin();
-  f.sessions.set(`oauth_state:${loginState}`, '{');
+  f.db.prepare('UPDATE oauth_states SET kind = ? WHERE token = ?').run('bogus', loginState);
   assert.equal((await f.callback(loginState)).status, 400);
-  assert.equal(f.sessions.has(`oauth_state:${loginState}`), false);
+  assert.equal(f.db.prepare('SELECT token FROM oauth_states WHERE token = ?').get(loginState), undefined);
   assert.equal(f.calls.length, 0);
 });
 
@@ -371,16 +401,19 @@ test('simultaneous link attempts return already_linked without attaching a secon
   f.seed('owner');
   const first = await f.beginLink('discord', 'owner');
   const second = await f.beginLink('discord', 'owner');
-  assert.equal(redirect(await f.callback(first), '/link-done').get('status'), 'ok');
+  const firstCode = redirect(await f.callback(first), '/link-done').get('code');
+  assert.equal(AuthLinkCompleteResponse.parse(await (await f.completeLink('owner', firstCode)).json()).status, 'ok');
   f.discord.id = 'different-discord';
-  assert.equal(redirect(await f.callback(second), '/link-done').get('status'), 'already_linked');
+  const secondCode = redirect(await f.callback(second), '/link-done').get('code');
+  assert.equal(AuthLinkCompleteResponse.parse(await (await f.completeLink('owner', secondCode)).json()).status, 'already_linked');
   assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM identity_credentials WHERE provider = ?').get('discord').count, 1);
 });
 
 test('unlink removes a provider, rejects missing or invalid providers, and prevents self-lockout', async (t) => {
   const f = fixture(t);
   f.seed('owner');
-  await f.callback(await f.beginLink('discord', 'owner'));
+  const code1 = redirect(await f.callback(await f.beginLink('discord', 'owner')), '/link-done').get('code');
+  await f.completeLink('owner', code1);
   let response = await f.request('/me/providers/discord', { method: 'DELETE', token: 'owner' });
   assert.equal(response.status, 200);
   assert.deepEqual(UnlinkProviderResponse.parse(await response.json()), { linked_providers: ['steam'] });
@@ -392,11 +425,25 @@ test('unlink removes a provider, rejects missing or invalid providers, and preve
   assert.deepEqual(await response.json(), { error: 'Cannot unlink your only sign-in method' });
   assert.equal((await f.request('/me/providers/github', { method: 'DELETE', token: 'owner' })).status, 400);
   assert.equal((await f.request('/me/providers/steam', { method: 'DELETE' })).status, 401);
-  await f.callback(await f.beginLink('discord', 'owner'));
+  const code2 = redirect(await f.callback(await f.beginLink('discord', 'owner')), '/link-done').get('code');
+  await f.completeLink('owner', code2);
   response = await f.request('/me/providers/steam', { method: 'DELETE', token: 'owner' });
   assert.deepEqual(await response.json(), { linked_providers: ['discord'] });
   response = await f.request('/me/providers/discord', { method: 'DELETE', token: 'owner' });
   assert.equal(response.status, 400);
+});
+
+test('unlink refuses to remove Steam when Discord is linked but disabled on the Worker', async (t) => {
+  const f = fixture(t, { configured: false });
+  f.seed('owner');
+  await linkCredentialToUser(f.env, { userId: 'owner', provider: 'discord', providerUserId: f.discord.id });
+  const response = await f.request('/me/providers/steam', { method: 'DELETE', token: 'owner' });
+  assert.equal(response.status, 400);
+  assert.deepEqual(await listUserProviders(f.env, 'owner'), ['steam', 'discord']);
+  // Removing the disabled Discord credential is still allowed because Steam stays enabled.
+  const ok = await f.request('/me/providers/discord', { method: 'DELETE', token: 'owner' });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(UnlinkProviderResponse.parse(await ok.json()), { linked_providers: ['steam'] });
 });
 
 test('atomic unlink guard preserves one provider during concurrent requests', async (t) => {
@@ -469,6 +516,7 @@ test('Discord auth and link routes honor AUTH_RL without minting state or sessio
   assert.ok(f.rateKeys.includes('auth:unknown'));
   assert.ok(f.rateKeys.includes('authcb:unknown'));
   assert.ok(f.rateKeys.includes('link:owner'));
-  assert.equal(f.puts.length, 1);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS count FROM oauth_states').get().count, 1);
+  assert.equal(f.puts.length, 0);
   assert.equal(f.calls.length, 0);
 });
