@@ -7,6 +7,7 @@ import { Hono } from 'hono';
 import { optionalAuth } from '../src/middleware/auth.ts';
 import { profileRoutes } from '../src/routes/profiles.ts';
 import { UpdateProfileResponse } from '../packages/social-types/src/schemas.ts';
+import { sqliteD1 } from './helpers/d1.mjs';
 
 const app = new Hono();
 app.use('*', optionalAuth);
@@ -43,25 +44,7 @@ function fixture(t) {
 
   // Execute the production route SQL against SQLite; only the D1 API wrapper
   // and remote KV/DO bindings are substituted.
-  const DB = {
-    prepare(sql) {
-      const statement = db.prepare(sql);
-      let args = [];
-      return {
-        bind(...values) { args = values; return this; },
-        async first(column) {
-          const row = statement.get(...args);
-          if (!row) return null;
-          for (const key of Object.keys(row)) {
-            if (row[key] instanceof Uint8Array) row[key] = Uint8Array.from(row[key]).buffer;
-          }
-          return column ? row[column] : row;
-        },
-        async all() { return { results: statement.all(...args) }; },
-        async run() { return { meta: statement.run(...args) }; },
-      };
-    },
-  };
+  const DB = sqliteD1(db);
   const gate = { calls: 0, deny: false, beforeReturn: () => {} };
   const env = {
     DB,

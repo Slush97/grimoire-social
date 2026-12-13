@@ -16,3 +16,8 @@ ADMIN_TOKEN=dev-admin-token-not-for-prod
 # server-to-server.
 STEAM_REALM=http://localhost:8787
 STEAM_RETURN_TO=http://localhost:8787/v1/auth/steam/callback
+
+# Optional Discord OAuth. Set all three to enable Discord sign-in and linking.
+# DISCORD_CLIENT_ID=replace-with-your-discord-client-id
+# DISCORD_CLIENT_SECRET=replace-with-your-discord-client-secret
+# DISCORD_REDIRECT_URI=http://localhost:8787/v1/auth/discord/callback

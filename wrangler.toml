@@ -46,7 +46,12 @@ new_sqlite_classes = ["PublishWindowDO"]
 # Public envvars (non-secret). Set secrets via `wrangler secret put`:
 #   STEAM_API_KEY    Steam Web API key for fetching profile names/avatars
 #   ADMIN_TOKEN      Bearer token for admin CLI
+#   DISCORD_CLIENT_SECRET  Optional Discord OAuth secret
+# Discord is disabled unless DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, and
+# DISCORD_REDIRECT_URI are all set. Register the exact callback URI in Discord.
 [vars]
 STEAM_REALM = "https://grimoire-social.slusheliott.workers.dev"
 STEAM_RETURN_TO = "https://grimoire-social.slusheliott.workers.dev/v1/auth/steam/callback"
 SESSION_TTL_SECONDS = "2592000"
+# DISCORD_CLIENT_ID = "replace-with-your-discord-client-id"
+# DISCORD_REDIRECT_URI = "https://grimoire-social.slusheliott.workers.dev/v1/auth/discord/callback"

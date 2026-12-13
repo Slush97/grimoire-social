@@ -22,9 +22,19 @@ export interface Env {
   STEAM_RETURN_TO: string;
   SESSION_TTL_SECONDS: string;
 
+  // Optional Discord OAuth credentials. Login stays disabled until all are set.
+  DISCORD_CLIENT_ID?: string;
+  DISCORD_CLIENT_SECRET?: string;
+  DISCORD_REDIRECT_URI?: string;
+
   // Secrets (set via `wrangler secret put`).
   STEAM_API_KEY: string;
   ADMIN_TOKEN: string;
+}
+
+export function isDiscordConfigured(env: Env): boolean {
+  return [env.DISCORD_CLIENT_ID, env.DISCORD_CLIENT_SECRET, env.DISCORD_REDIRECT_URI]
+    .every((value) => Boolean(value?.trim()) && !value?.trim().startsWith('replace-with-'));
 }
 
 export interface AuthedUser {

@@ -1,7 +1,7 @@
 {
   "name": "@grimoire/social-types",
-  "version": "0.1.0",
-  "description": "Shared Zod wire-format schemas and hero roster for Grimoire Social and the Grimoire desktop client.",
+  "version": "0.2.0",
+  "description": "Shared Zod wire-format schemas, tags, and hero roster for Grimoire Social and the Grimoire desktop client.",
   "type": "module",
   "main": "./dist/schemas.js",
   "types": "./dist/schemas.d.ts",
@@ -13,6 +13,10 @@
     "./heroes": {
       "types": "./dist/heroes.d.ts",
       "default": "./dist/heroes.js"
+    },
+    "./tags": {
+      "types": "./dist/tags.d.ts",
+      "default": "./dist/tags.js"
     }
   },
   "files": [
