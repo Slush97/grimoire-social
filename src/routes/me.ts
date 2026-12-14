@@ -7,6 +7,7 @@ import { isDiscordConfigured } from '../env';
 import { requireAuth } from '../middleware/auth';
 import { AuthProvider, type MeResponse, type ProfileSummary, type UnlinkProviderResponse } from '../shared/schemas';
 import { listUserProviders, unlinkCredentialFromUser } from '../db/queries';
+import { invalidateProfileListCache } from '../db/listCache';
 import { deleteUserProfileIndexes, parseModSubmissionIds, parseProfileTags } from '../db/searchIndex';
 
 export const meRoutes = new Hono<{ Bindings: Env; Variables: Variables }>();
@@ -176,6 +177,7 @@ meRoutes.delete('/', async (c) => {
     // Finally hard-delete the user row.
     c.env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(user.id),
   ]);
+  invalidateProfileListCache(c.env.DB);
 
   // Best-effort: invalidate the current session. We can't enumerate KV by
   // value, so other live sessions for this user expire naturally via TTL.

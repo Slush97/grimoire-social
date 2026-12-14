@@ -23,6 +23,13 @@ import {
 } from '../shared/schemas';
 import { newProfileId } from '../db/queries';
 import {
+  buildProfileListCacheKey,
+  getListCacheTtlMs,
+  invalidateProfileListCache,
+  readProfileListCache,
+  writeProfileListCache,
+} from '../db/listCache';
+import {
   buildFtsQuery,
   deleteProfileIndexes,
   parseModSubmissionIds,
@@ -42,6 +49,26 @@ import {
 export const profileRoutes = new Hono<{ Bindings: Env; Variables: Variables }>();
 
 const PAGE_SIZE = 20;
+const PUBLIC_LIST_CACHE_CONTROL = 'public, max-age=60, s-maxage=60, stale-while-revalidate=30';
+
+async function hydrateViewerLikes(
+  db: D1Database,
+  viewerId: string,
+  profiles: ProfileSummary[]
+): Promise<ProfileSummary[]> {
+  if (profiles.length === 0) return [];
+  const ids = profiles.map((p) => p.id);
+  const placeholders = ids.map(() => '?').join(', ');
+  const liked = await db
+    .prepare(
+      `SELECT profile_id FROM likes
+        WHERE voter_user_id = ? AND profile_id IN (${placeholders})`
+    )
+    .bind(viewerId, ...ids)
+    .all<{ profile_id: string }>();
+  const likedIds = new Set(liked.results.map((r) => r.profile_id));
+  return profiles.map((p) => ({ ...p, viewer_has_liked: likedIds.has(p.id) }));
+}
 
 /** Decode the JSON-encoded thumbnail_urls column into an array of strings.
  *  Tolerates malformed rows (returns null) so a single bad row can't 500 the
@@ -79,16 +106,53 @@ profileRoutes.get('/', async (c) => {
   }
   const { sort, hero, hideNsfw, page, tags, q } = parsed.data;
   const offset = (page - 1) * PAGE_SIZE;
+  const hasAuthHeader = Boolean(c.req.header('Authorization'));
+  const viewer = c.get('user');
+
+  const applyListCacheHeaders = () => {
+    c.header('Vary', 'Authorization');
+    c.header(
+      'Cache-Control',
+      hasAuthHeader ? 'private, no-store' : PUBLIC_LIST_CACHE_CONTROL
+    );
+  };
+
   const ftsQuery = q ? buildFtsQuery(q) : null;
   if (params.has('q') && !ftsQuery) {
+    applyListCacheHeaders();
     return c.json({ page, page_size: PAGE_SIZE, total: 0, profiles: [] } satisfies ListProfilesResponse);
   }
+
+  // Skip the in-isolate cache for free-text search so arbitrary queries cannot
+  // churn out the hot browse pages.
+  const cacheTtlMs = ftsQuery ? 0 : getListCacheTtlMs(c.env);
+  const cacheKey = cacheTtlMs > 0
+    ? buildProfileListCacheKey({ sort, hero, hideNsfw, page, tags })
+    : null;
+
+  if (cacheKey) {
+    const cached = readProfileListCache(c.env.DB, cacheKey);
+    if (cached) {
+      const profiles = viewer
+        ? await hydrateViewerLikes(c.env.DB, viewer.id, cached.profiles)
+        : cached.profiles;
+      applyListCacheHeaders();
+      return c.json({
+        page,
+        page_size: PAGE_SIZE,
+        total: cached.total,
+        profiles,
+      } satisfies ListProfilesResponse);
+    }
+  }
+
   const searchJoin = ftsQuery
     ? 'JOIN published_profiles_fts fts ON fts.profile_id = p.id'
     : '';
 
-  // Build ORDER BY clause. We rely on the partial indexes from migration 0001
-  // for top/new/featured; trending uses a recency-weighted like decay.
+  // Build ORDER BY clause. Partial indexes in migration 0006 cover top, new,
+  // and featured (including the `id ASC` tiebreaker and `has_nsfw` filter) so
+  // SQLite streams rows without an ephemeral temp B-tree.
   let orderBy = 'p.like_count DESC, p.created_at DESC, p.id ASC';
   const orderBinds: unknown[] = [];
   if (sort === 'new') orderBy = 'p.created_at DESC, p.id ASC';
@@ -100,35 +164,41 @@ profileRoutes.get('/', async (c) => {
     orderBinds.push(nowSec, nowSec);
   }
 
-  const conditions: string[] = ['p.deleted_at IS NULL', 'u.banned_at IS NULL'];
+  const filterConditions: string[] = [];
   const binds: unknown[] = [];
   if (hero) {
-    conditions.push('EXISTS (SELECT 1 FROM profile_heroes ph WHERE ph.profile_id = p.id AND ph.hero = ?)');
+    filterConditions.push('EXISTS (SELECT 1 FROM profile_heroes ph WHERE ph.profile_id = p.id AND ph.hero = ?)');
     binds.push(hero);
   } else if (sort === 'hero') {
-    conditions.push('p.primary_hero IS NOT NULL');
+    filterConditions.push('p.primary_hero IS NOT NULL');
   }
   for (const tag of tags ?? []) {
-    conditions.push('EXISTS (SELECT 1 FROM profile_tags pt WHERE pt.profile_id = p.id AND pt.tag = ?)');
+    filterConditions.push('EXISTS (SELECT 1 FROM profile_tags pt WHERE pt.profile_id = p.id AND pt.tag = ?)');
     binds.push(tag);
   }
   if (ftsQuery) {
-    conditions.push('published_profiles_fts MATCH ?');
+    filterConditions.push('published_profiles_fts MATCH ?');
     binds.push(ftsQuery);
   }
   if (hideNsfw) {
-    conditions.push('p.has_nsfw = 0');
+    filterConditions.push('p.has_nsfw = 0');
   }
   if (sort === 'featured') {
-    conditions.push('p.is_featured = 1');
+    filterConditions.push('p.is_featured = 1');
   }
-  const where = conditions.join(' AND ');
+
+  const listWhere = ['p.deleted_at IS NULL', 'u.banned_at IS NULL', ...filterConditions].join(' AND ');
+  // Exclude banned owners via the partial `idx_users_banned` index instead of
+  // joining `users` on every row in COUNT(*), cutting COUNT(*) row reads in half.
+  const countWhere = [
+    'p.deleted_at IS NULL',
+    'p.owner_user_id NOT IN (SELECT id FROM users WHERE banned_at IS NOT NULL)',
+    ...filterConditions,
+  ].join(' AND ');
 
   // When the request is authenticated we LEFT JOIN the viewer's like rows so
-  // the response can include viewer_has_liked per card without a second
-  // round-trip. The signed-out path skips the join entirely so anonymous
-  // browsing stays cheap.
-  const viewer = c.get('user');
+  // a cache miss still stays a single list round-trip. The signed-out path
+  // skips the join entirely.
   const viewerJoin = viewer
     ? `LEFT JOIN likes vl
          ON vl.profile_id = p.id AND vl.voter_user_id = ?`
@@ -149,7 +219,7 @@ profileRoutes.get('/', async (c) => {
          JOIN users u ON u.id = p.owner_user_id
          ${viewerJoin}
          ${searchJoin}
-        WHERE ${where}
+        WHERE ${listWhere}
         ORDER BY ${orderBy}
         LIMIT ? OFFSET ?`
     )
@@ -165,13 +235,20 @@ profileRoutes.get('/', async (c) => {
       viewer_has_liked: number | null;
     }>();
 
-  const total = await c.env.DB
-    .prepare(`SELECT COUNT(*) AS n FROM published_profiles p
-      JOIN users u ON u.id = p.owner_user_id ${searchJoin} WHERE ${where}`)
-    .bind(...binds)
-    .first<{ n: number }>();
+  // Short-circuit COUNT(*) whenever the returned page already proves the total
+  // (page 1 with fewer than PAGE_SIZE rows, or a non-empty final page).
+  let totalCount: number;
+  if (rows.results.length < PAGE_SIZE && (page === 1 || rows.results.length > 0)) {
+    totalCount = offset + rows.results.length;
+  } else {
+    const total = await c.env.DB
+      .prepare(`SELECT COUNT(*) AS n FROM published_profiles p ${searchJoin} WHERE ${countWhere}`)
+      .bind(...binds)
+      .first<{ n: number }>();
+    totalCount = total?.n ?? 0;
+  }
 
-  const profiles: ProfileSummary[] = rows.results.map((r) => ({
+  const baseProfiles: ProfileSummary[] = rows.results.map((r) => ({
     id: r.id,
     title: r.title,
     description: r.description,
@@ -187,15 +264,27 @@ profileRoutes.get('/', async (c) => {
     heroes: parseHeroes(r.heroes),
     tags: parseProfileTags(r.tags),
     mod_submission_ids: parseModSubmissionIds(r.mod_submission_ids),
-    viewer_has_liked: viewer ? r.viewer_has_liked === 1 : null,
+    viewer_has_liked: null,
   }));
+
+  if (cacheKey) {
+    writeProfileListCache(c.env.DB, cacheKey, { total: totalCount, profiles: baseProfiles }, cacheTtlMs);
+  }
+
+  const profiles: ProfileSummary[] = viewer
+    ? baseProfiles.map((p, idx) => ({
+        ...p,
+        viewer_has_liked: rows.results[idx]?.viewer_has_liked === 1,
+      }))
+    : baseProfiles;
 
   const body: ListProfilesResponse = {
     page,
     page_size: PAGE_SIZE,
-    total: total?.n ?? 0,
+    total: totalCount,
     profiles,
   };
+  applyListCacheHeaders();
   return c.json(body);
 });
 
@@ -334,6 +423,7 @@ profileRoutes.post('/', requireAuth, async (c) => {
       tags?.length ? JSON.stringify(tags) : null,
       derived.mod_submission_ids.length ? JSON.stringify(derived.mod_submission_ids) : null
     ), ...syncProfileIndexes(c.env.DB, id)]);
+  invalidateProfileListCache(c.env.DB);
 
   const response: PublishResponse = {
     id,
@@ -482,6 +572,7 @@ async function updatePublishedProfile(
   ]);
   const updated = written.results[0];
   if (!updated) return c.json({ error: 'not found' }, 404);
+  invalidateProfileListCache(c.env.DB);
 
   // Mirror GET /:id so the client can swap its cached row in place.
   const blobBytes = replacement?.blobBytes ?? new Uint8Array(row.profile_blob);
@@ -529,6 +620,7 @@ profileRoutes.delete('/:id', requireAuth, async (c) => {
   await c.env.DB.batch([c.env.DB
     .prepare(`UPDATE published_profiles SET deleted_at = ? WHERE id = ?`)
     .bind(now, id), ...deleteProfileIndexes(c.env.DB, id)]);
+  invalidateProfileListCache(c.env.DB);
   return c.body(null, 204);
 });
 

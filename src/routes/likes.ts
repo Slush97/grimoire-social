@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import type { Env, Variables } from '../env';
 import { requireAuth } from '../middleware/auth';
 import { rateLimitOrFail } from '../middleware/rateLimit';
+import { invalidateProfileListCache } from '../db/listCache';
 import type { LikeResponse } from '../shared/schemas';
 
 export const likeRoutes = new Hono<{ Bindings: Env; Variables: Variables }>();
@@ -52,6 +53,7 @@ likeRoutes.post('/:id/like', async (c) => {
       .bind(id),
   ]);
   const fresh = (results[2] as D1Result<{ like_count: number }>).results?.[0];
+  invalidateProfileListCache(c.env.DB);
 
   const body: LikeResponse = {
     profile_id: id,
@@ -91,6 +93,7 @@ likeRoutes.delete('/:id/like', async (c) => {
   ]);
   const fresh = (results[2] as D1Result<{ like_count: number }>).results?.[0];
   if (!fresh) return c.json({ error: 'not found' }, 404);
+  invalidateProfileListCache(c.env.DB);
 
   const body: LikeResponse = {
     profile_id: id,

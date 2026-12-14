@@ -43,6 +43,11 @@ class_name = "PublishWindowDO"
 tag = "v1"
 new_sqlite_classes = ["PublishWindowDO"]
 
+# Edge caching for anonymous public GET responses (Cache-Control driven,
+# RFC 9111). Authenticated and mutation routes set `private, no-store`.
+[cache]
+enabled = true
+
 # Public envvars (non-secret). Set secrets via `wrangler secret put`:
 #   STEAM_API_KEY    Steam Web API key for fetching profile names/avatars
 #   ADMIN_TOKEN      Bearer token for admin CLI
@@ -53,5 +58,6 @@ new_sqlite_classes = ["PublishWindowDO"]
 STEAM_REALM = "https://grimoire-social.slusheliott.workers.dev"
 STEAM_RETURN_TO = "https://grimoire-social.slusheliott.workers.dev/v1/auth/steam/callback"
 SESSION_TTL_SECONDS = "2592000"
+LIST_CACHE_TTL_SECONDS = "60"
 # DISCORD_CLIENT_ID = "replace-with-your-discord-client-id"
 # DISCORD_REDIRECT_URI = "https://grimoire-social.slusheliott.workers.dev/v1/auth/discord/callback"

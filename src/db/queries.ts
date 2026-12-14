@@ -3,6 +3,7 @@
 
 import type { Env } from '../env';
 import { AuthProvider } from '../shared/schemas';
+import { invalidateProfileListCache } from './listCache';
 import { refreshOwnerName } from './searchIndex';
 
 // ---------- ID generation ----------
@@ -168,6 +169,7 @@ export async function refreshUserProfile(
     .bind(args.display_name, args.avatar_url, userId),
     ...refreshOwnerName(env.DB, userId),
   ]);
+  invalidateProfileListCache(env.DB);
 }
 
 // ---------- Profiles ----------
