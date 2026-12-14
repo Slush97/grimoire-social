@@ -12,6 +12,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { Env, Variables } from '../env';
 import { requireAdmin } from '../middleware/auth';
+import { invalidateProfileListCache } from '../db/listCache';
 import { deleteProfileIndexes, deleteUserProfileIndexes, syncProfileIndexes } from '../db/searchIndex';
 import {
   base64urlEncode,
@@ -218,6 +219,7 @@ adminRoutes.post('/profiles/:id/delete', async (c) => {
       )
       .bind(now, parsed.data.reason ?? null, id),
   ]);
+  invalidateProfileListCache(c.env.DB);
   return c.json({ ok: true });
 });
 
@@ -241,6 +243,7 @@ adminRoutes.post('/profiles/:id/feature', async (c) => {
   if ((result.meta.changes ?? 0) === 0) {
     return c.json({ error: 'not found' }, 404);
   }
+  invalidateProfileListCache(c.env.DB);
   return c.json({ ok: true, featured: parsed.data.featured });
 });
 
@@ -292,6 +295,7 @@ adminRoutes.post('/users/:id/ban', async (c) => {
       .bind(id)
       .run();
   }
+  invalidateProfileListCache(c.env.DB);
   return c.json({ ok: true, banned: parsed.data.banned });
 });
 
@@ -409,6 +413,7 @@ adminRoutes.post('/backfill-derived', async (c) => {
     if (rows.length < PAGE) break;
   }
 
+  if (updated > 0) invalidateProfileListCache(c.env.DB);
   return c.json({
     ok: true,
     updated,
@@ -419,8 +424,8 @@ adminRoutes.post('/backfill-derived', async (c) => {
 
 // GET /v1/admin/stats
 //
-// Single-shot overview: row counts and 24h activity. Cheap aggregate queries
-// against D1. Consumed by the admin dashboard's home panel.
+// Single-shot overview: row counts and 24h activity. Uses one conditional
+// aggregate per table (4 scans instead of 12) to keep D1 read volume low.
 export interface AdminStats {
   users: { total: number; banned: number; new_24h: number };
   profiles: { total: number; deleted: number; featured: number; new_24h: number };
@@ -431,25 +436,66 @@ export interface AdminStats {
 adminRoutes.get('/stats', async (c) => {
   const since24h = Math.floor(Date.now() / 1000) - 86400;
   const rows = await c.env.DB.batch([
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE banned_at IS NOT NULL`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM users WHERE created_at >= ?`).bind(since24h),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM published_profiles`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM published_profiles WHERE deleted_at IS NOT NULL`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM published_profiles WHERE is_featured = 1 AND deleted_at IS NULL`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM published_profiles WHERE created_at >= ?`).bind(since24h),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM likes`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM likes WHERE created_at >= ?`).bind(since24h),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM reports WHERE resolved_at IS NULL`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM reports`),
-    c.env.DB.prepare(`SELECT COUNT(*) AS n FROM reports WHERE created_at >= ?`).bind(since24h),
+    c.env.DB
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN banned_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS banned,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new_24h
+           FROM users`
+      )
+      .bind(since24h),
+    c.env.DB
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS deleted,
+                COALESCE(SUM(CASE WHEN is_featured = 1 AND deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS featured,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new_24h
+           FROM published_profiles`
+      )
+      .bind(since24h),
+    c.env.DB
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new_24h
+           FROM likes`
+      )
+      .bind(since24h),
+    c.env.DB
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN resolved_at IS NULL THEN 1 ELSE 0 END), 0) AS open,
+                COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS new_24h
+           FROM reports`
+      )
+      .bind(since24h),
   ]);
-  const n = (i: number): number => (rows[i]?.results?.[0] as { n: number } | undefined)?.n ?? 0;
+  const usersRow = rows[0]?.results?.[0] as { total: number; banned: number; new_24h: number } | undefined;
+  const profilesRow = rows[1]?.results?.[0] as
+    | { total: number; deleted: number; featured: number; new_24h: number }
+    | undefined;
+  const likesRow = rows[2]?.results?.[0] as { total: number; new_24h: number } | undefined;
+  const reportsRow = rows[3]?.results?.[0] as { open: number; total: number; new_24h: number } | undefined;
   const body: AdminStats = {
-    users:    { total: n(0),  banned: n(1),   new_24h: n(2) },
-    profiles: { total: n(3),  deleted: n(4),  featured: n(5), new_24h: n(6) },
-    likes:    { total: n(7),  new_24h: n(8) },
-    reports:  { open: n(9),   total: n(10),   new_24h: n(11) },
+    users: {
+      total: usersRow?.total ?? 0,
+      banned: usersRow?.banned ?? 0,
+      new_24h: usersRow?.new_24h ?? 0,
+    },
+    profiles: {
+      total: profilesRow?.total ?? 0,
+      deleted: profilesRow?.deleted ?? 0,
+      featured: profilesRow?.featured ?? 0,
+      new_24h: profilesRow?.new_24h ?? 0,
+    },
+    likes: {
+      total: likesRow?.total ?? 0,
+      new_24h: likesRow?.new_24h ?? 0,
+    },
+    reports: {
+      open: reportsRow?.open ?? 0,
+      total: reportsRow?.total ?? 0,
+      new_24h: reportsRow?.new_24h ?? 0,
+    },
   };
   return c.json(body);
 });
@@ -642,6 +688,7 @@ adminRoutes.post('/profiles/:id/undelete', async (c) => {
   if ((result.meta.changes ?? 0) === 0) {
     return c.json({ error: 'cannot undelete profile' }, 409);
   }
+  invalidateProfileListCache(c.env.DB);
   return c.json({ ok: true });
 });
 

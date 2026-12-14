@@ -21,6 +21,7 @@ export interface Env {
   STEAM_REALM: string;
   STEAM_RETURN_TO: string;
   SESSION_TTL_SECONDS: string;
+  LIST_CACHE_TTL_SECONDS?: string;
 
   // Optional Discord OAuth credentials. Login stays disabled until all are set.
   DISCORD_CLIENT_ID?: string;

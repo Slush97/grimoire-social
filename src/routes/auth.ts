@@ -138,6 +138,7 @@ async function findLinkUser(env: Env, userId: string): Promise<UserRow | null> {
 
 authRoutes.get('/providers', (c) => {
   const body: AuthProvidersResponse = { providers: isDiscordConfigured(c.env) ? ['steam', 'discord'] : ['steam'] };
+  c.header('Cache-Control', 'public, max-age=300, s-maxage=300');
   return c.json(body);
 });
 
